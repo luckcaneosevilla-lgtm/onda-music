@@ -133,7 +133,17 @@ def reason(error):
     for needle,code in [('cookies are no longer valid','cookies_expired'),('not a bot','bot_check'),('sign in','sign_in_required'),('javascript runtime','javascript_required'),('requested format','format_unavailable'),('http error 403','upstream_403'),('timed out','network_timeout'),('not available','video_unavailable')]:
         if needle in text:return code
     return 'extract_failed'
-profiles=[('yt-dlp-direct',['visionos']),('yt-dlp-compatible',None),('yt-dlp-alt',['tv','web_safari','mweb','visionos'])]
+def truncated(ydl,url):
+    # Datacenter IPs may get only the first MiB of a URL: the song would
+    # start and die seconds later. Any answer but 206 rejects it, except a slow check.
+    size=re.search(r'[?&]clen=(\\d+)',url)
+    if not size or int(size[1])<=1048576:return False
+    from yt_dlp.networking import Request
+    try:
+        response=ydl.urlopen(Request(url,headers={'Range':'bytes=1048576-1048577'},extensions={'timeout':2}))
+        status=response.status;response.close();return status!=206
+    except Exception as error:return 'timed out' not in str(error).lower()
+profiles=[('yt-dlp-direct',['ios_producer']),('yt-dlp-compatible',None),('yt-dlp-alt',['tv','web_safari','mweb','visionos'])]
 # Token minting can take seconds on a small provider: the fast usual client goes
 # first and the PO-token clients follow, for when YouTube refuses it (bot_check).
 if pot:profiles.insert(1,('yt-dlp-pot',['mweb','android_vr']))
@@ -147,6 +157,7 @@ if re.fullmatch(r'[A-Za-z0-9_-]{11}',video_id):
             with YoutubeDL(dict(config,logger=Quiet())) as ydl:
                 info=ydl.extract_info('https://www.youtube.com/watch?v='+video_id,download=False)
                 url=info.get('url');del info
+                if url and truncated(ydl,url):url=None;failure='truncated_stream'
         except Exception as error:failure=reason(error)
         gc.collect()
         if url:break

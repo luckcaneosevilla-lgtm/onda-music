@@ -5,7 +5,7 @@ import re
 import queue
 import threading
 import time
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, urljoin
 
 from audio_resolver import YtDlpResolver
 from music_provider import secure_context, get_response
@@ -17,7 +17,12 @@ CLIENT={'clientName':'ANDROID_VR','clientVersion':'1.60.19','deviceMake':'Oculus
 HEADERS={'Content-Type':'application/json','User-Agent':'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; Quest 3) gzip',
          'X-YouTube-Client-Name':'28','X-YouTube-Client-Version':'1.60.19'}
 
-PROFILES=[(CLIENT,HEADERS),
+# IOS_PRODUCER needs neither a PO token nor a JavaScript player (yt-dlp 2026.12).
+PROFILES=[({'clientName':'IOS_PRODUCER','clientVersion':'0.147.945','deviceMake':'Apple','deviceModel':'iPhone16,2',
+      'osName':'iPhone','osVersion':'18.3.2.22D82','hl':'en','gl':'US'},
+     {'Content-Type':'application/json','User-Agent':'com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+      'X-YouTube-Client-Name':'92','X-YouTube-Client-Version':'0.147.945'}),
+    (CLIENT,HEADERS),
     ({'clientName':'VISIONOS','clientVersion':'1.02','deviceMake':'Apple','deviceModel':'RealityDevice17,1',
       'osName':'visionOS','osVersion':'26.5.23O471','hl':'en','gl':'US'},
      {'Content-Type':'application/json','User-Agent':'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15',
@@ -27,12 +32,16 @@ PROFILES=[(CLIENT,HEADERS),
       'X-YouTube-Client-Name':'7','X-YouTube-Client-Version':'7.20260707.07.00'})]
 
 
+# YouTube can serve a datacenter IP only the first MiB of a URL and refuse the rest.
+FREE_BYTES=1024*1024
+
+
 class InnerTubeResolver:
-    def __init__(self,timeout=.7,preferred='VISIONOS'):
+    def __init__(self,timeout=.7,preferred='IOS_PRODUCER'):
         self.timeout=timeout;self.cache={};self.failures={};self.lock=threading.Lock();self.inflight={}
         self.connections=queue.LifoQueue(maxsize=4);self.visitor_lock=threading.Lock()
         self.visitor=None;self.visitor_expires=0;self.visitor_retry=0
-        self.preferred=preferred if preferred in {p[0]['clientName'] for p in PROFILES} else 'VISIONOS'
+        self.preferred=preferred if preferred in {p[0]['clientName'] for p in PROFILES} else 'IOS_PRODUCER'
         self.refreshes={}
         self.context=secure_context()
 
@@ -108,6 +117,30 @@ class InnerTubeResolver:
             return {'url':f['url'],'mime':f['mimeType'].split(';')[0],'source':'innertube','expires':expires}
         return None
 
+    @staticmethod
+    def truncated(item):
+        """True when YouTube refuses this URL's bytes after the first MiB.
+
+        Such a URL starts playing and then dies seconds later, so the song was
+        skipped. Any answer but 206 rejects it; only a slow check accepts the URL.
+        """
+        try:total=int(parse_qs(urlparse(item['url']).query).get('clen',['0'])[0])
+        except ValueError:return False
+        if total<=FREE_BYTES:return False
+        url=item['url'];connection=None
+        try:
+            for _ in range(3):
+                if not YtDlpResolver.allowed(url):return True
+                connection,response=get_response(url,{'Range':f'bytes={FREE_BYTES}-{FREE_BYTES+1}','User-Agent':item['user_agent']},timeout=1)
+                if response.status in (301,302,303,307,308):
+                    url=urljoin(url,response.getheader('Location',''));connection.close();connection=None;continue
+                return response.status!=206
+        except TimeoutError:return False
+        except (OSError,http.client.HTTPException,ValueError,ProviderError):pass
+        finally:
+            if connection:connection.close()
+        return True
+
     def resolve(self,video_id):
         """Coalesce Play, speculative warming and metadata preparation per song."""
         if not isinstance(video_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]{11}',video_id):return None
@@ -148,9 +181,13 @@ class InnerTubeResolver:
                     data=json.loads(raw) if code==200 else {}
                     status=data.get('playabilityStatus',{}).get('status','http_'+str(code))
                     item=self.select(data,video_id)
-                    metric('innertube_client',video_id=video_id,client=client_name,status=status,success=bool(item))
                     if item:
                         item.update(client=client_name,user_agent=base_headers['User-Agent'])
+                        if self.truncated(item):item=None;status='truncated_stream'
+                    metric('innertube_client',video_id=video_id,client=client_name,status=status,success=bool(item))
+                    if item:
+                        # The next song starts with the client that really works here.
+                        self.preferred=client_name
                         break
                     if status=='LOGIN_REQUIRED' and not refreshed:
                         refreshed=True;visitor=self.visitor_data(video_id,rejected=visitor)
@@ -190,7 +227,6 @@ class InnerTubeResolver:
         if not item:return None
         resolved=time.perf_counter();url=item['url'];connection=None
         try:
-            from urllib.parse import urljoin
             for _ in range(4):
                 if not YtDlpResolver.allowed(url):break
                 headers={'User-Agent':item.get('user_agent',HEADERS['User-Agent'])}

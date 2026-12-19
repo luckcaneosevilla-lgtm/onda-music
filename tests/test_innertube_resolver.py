@@ -104,7 +104,31 @@ class InnerTubeTests(unittest.TestCase):
         blocked=(200,json.dumps(payload(playabilityStatus={'status':'LOGIN_REQUIRED'})).encode())
         with patch.object(resolver,'request',side_effect=[blocked,(200,b'{"visitorData":"new"}'),blocked,
                                                          (200,json.dumps(payload()).encode())]):
-            self.assertEqual(resolver.resolve(VID)['client'],'VISIONOS')
+            self.assertEqual(resolver.resolve(VID)['client'],'IOS_PRODUCER')
+
+    def test_stream_cut_after_first_mebibyte_uses_the_next_client(self):
+        resolver=InnerTubeResolver(preferred='VISIONOS');resolver.visitor='v';resolver.visitor_expires=time.monotonic()+1800
+        data=payload();data['streamingData']['adaptiveFormats'][0]['url']=URL+'&clen=4000000'
+        refused=(Mock(),Mock(status=403));complete=(Mock(),Mock(status=206))
+        with patch.object(resolver,'request',return_value=(200,json.dumps(data).encode())),\
+             patch('innertube_resolver.get_response',side_effect=[refused,complete]) as get:
+            self.assertEqual(resolver.resolve(VID)['client'],'IOS_PRODUCER')
+        self.assertEqual(get.call_args.args[1]['Range'],'bytes=1048576-1048577')
+        self.assertEqual(resolver.preferred,'IOS_PRODUCER')
+        refused[0].close.assert_called_once();complete[0].close.assert_called_once()
+
+    def test_stream_refused_by_every_client_is_never_returned(self):
+        resolver=InnerTubeResolver();resolver.visitor='v';resolver.visitor_expires=time.monotonic()+1800
+        data=payload();data['streamingData']['adaptiveFormats'][0]['url']=URL+'&clen=4000000'
+        with patch.object(resolver,'request',return_value=(200,json.dumps(data).encode())),\
+             patch('innertube_resolver.get_response',side_effect=lambda *a,**k:(Mock(),Mock(status=403))):
+            self.assertIsNone(resolver.resolve(VID))
+
+    def test_short_song_or_slow_check_keeps_the_stream(self):
+        item={'url':URL+'&clen=900000','user_agent':'x'}
+        with patch('innertube_resolver.get_response',side_effect=TimeoutError()) as get:
+            self.assertFalse(InnerTubeResolver.truncated(item));get.assert_not_called()
+            self.assertFalse(InnerTubeResolver.truncated(dict(item,url=URL+'&clen=4000000')));get.assert_called_once()
 
     def test_visitor_expiry_and_rejected_token_single_refresh(self):
         resolver=InnerTubeResolver();resolver.visitor='expired';resolver.visitor_expires=0
