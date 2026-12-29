@@ -135,12 +135,12 @@ def reason(error):
     return 'extract_failed'
 def truncated(ydl,url):
     # Datacenter IPs may get only the first MiB of a URL: the song would
-    # start and die seconds later. Any answer but 206 rejects it, except a slow check.
+    # start and die seconds later. Ask for its last bytes. Any answer but 206 rejects it, except a slow check.
     size=re.search(r'[?&]clen=(\\d+)',url)
     if not size or int(size[1])<=1048576:return False
     from yt_dlp.networking import Request
     try:
-        response=ydl.urlopen(Request(url,headers={'Range':'bytes=1048576-1048577'},extensions={'timeout':2}))
+        response=ydl.urlopen(Request(url,headers={'Range':'bytes=%d-%d'%(int(size[1])-2,int(size[1])-1)},extensions={'timeout':2}))
         status=response.status;response.close();return status!=206
     except Exception as error:return 'timed out' not in str(error).lower()
 profiles=[('yt-dlp-direct',['ios_producer']),('yt-dlp-compatible',None),('yt-dlp-alt',['tv','web_safari','mweb','visionos'])]

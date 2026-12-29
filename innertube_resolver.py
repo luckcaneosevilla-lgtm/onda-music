@@ -42,7 +42,7 @@ class InnerTubeResolver:
         self.connections=queue.LifoQueue(maxsize=4);self.visitor_lock=threading.Lock()
         self.visitor=None;self.visitor_expires=0;self.visitor_retry=0
         self.preferred=preferred if preferred in {p[0]['clientName'] for p in PROFILES} else 'IOS_PRODUCER'
-        self.refreshes={};self.verified={};self.cut={}
+        self.refreshes={};self.cut={}
         self.context=secure_context()
 
     def request(self,method,path,body=None,headers=None):
@@ -119,7 +119,10 @@ class InnerTubeResolver:
 
     @staticmethod
     def coverage(item):
-        """Does YouTube serve this URL after the first MiB? 'full', 'cut' or 'unknown'.
+        """Does YouTube serve this URL to its end? 'full', 'cut' or 'unknown'.
+
+        Ask for the last bytes: the cut is not exactly at 1 MiB, and a check at
+        that edge got 206 from URLs that refused everything after it.
 
         A cut URL starts playing and then dies seconds later, so the song was
         skipped. 'unknown' (a slow check, or a song that fits in the first MiB)
@@ -132,7 +135,7 @@ class InnerTubeResolver:
         try:
             for _ in range(3):
                 if not YtDlpResolver.allowed(url):return 'cut'
-                connection,response=get_response(url,{'Range':f'bytes={FREE_BYTES}-{FREE_BYTES+1}','User-Agent':item['user_agent']},timeout=1)
+                connection,response=get_response(url,{'Range':f'bytes={total-2}-{total-1}','User-Agent':item['user_agent']},timeout=1)
                 if response.status in (301,302,303,307,308):
                     url=urljoin(url,response.getheader('Location',''));connection.close();connection=None;continue
                 return 'full' if response.status==206 else 'cut'
@@ -186,16 +189,13 @@ class InnerTubeResolver:
                     item=self.select(data,video_id)
                     if item:
                         item.update(client=client_name,user_agent=base_headers['User-Agent'])
-                        # The cut depends on the client and this server's IP, not on the song:
-                        # one full check covers the next two minutes of songs.
-                        if self.verified.get(client_name,0)<=time.monotonic():
-                            coverage=self.coverage(item)
-                            if coverage=='full':self.verified[client_name]=time.monotonic()+120
-                            elif coverage=='cut':
-                                self.cut[client_name]=time.monotonic()+600;item=None;status='truncated_stream'
-                            elif 'clen=' in item['url'] and int(parse_qs(urlparse(item['url']).query).get('clen',['0'])[0])>FREE_BYTES:
-                                # Slow check: look for a proven client first, keep this one in reserve.
-                                unproven=unproven or item;item=None;status='unproven_stream'
+                        # Check every URL: the same client can serve one song whole and cut the next.
+                        coverage=self.coverage(item)
+                        if coverage=='cut':
+                            self.cut[client_name]=time.monotonic()+600;item=None;status='truncated_stream'
+                        elif coverage=='unknown' and 'clen=' in item['url'] and int(parse_qs(urlparse(item['url']).query).get('clen',['0'])[0])>FREE_BYTES:
+                            # Slow check: look for a proven client first, keep this one in reserve.
+                            unproven=unproven or item;item=None;status='unproven_stream'
                     metric('innertube_client',video_id=video_id,client=client_name,status=status,success=bool(item))
                     if item:
                         # The next song starts with the client that really works here.
@@ -234,8 +234,6 @@ class InnerTubeResolver:
             if self.refreshes.get(video_id,0)>stamp:return False
             if len(self.refreshes)>=500:self.refreshes.pop(next(iter(self.refreshes)))
             self.refreshes[video_id]=stamp+30
-            # A listener had to recover: check the clients again.
-            self.verified.clear()
             self.cache.pop(video_id,None);self.failures.pop(video_id,None)
         return True
 
