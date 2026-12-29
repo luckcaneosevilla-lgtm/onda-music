@@ -210,6 +210,14 @@ class MusicProvider:
             self.cache[key]=(time.time()+600,result)
         return result
 
+    def limit(self,key,per_minute):
+        stamp=time.time()
+        with self.lock:
+            until,count=self.rate.get(key,(stamp+60,0))
+            if stamp>until:until,count=stamp+60,0
+            if count>=per_minute:raise ProviderError(429,'rate_limit','Demasiadas peticiones seguidas. Espera un minuto.',60)
+            self.rate[key]=(until,count+1)
+
     # Artist profiles, radio and lyrics: cached, separately rate limited (the player
     # calls them on its own), and every playable song is stored in the catalog.
     def extra(self,user_id,key,seconds,fetch):

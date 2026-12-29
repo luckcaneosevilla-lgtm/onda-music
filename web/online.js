@@ -33,7 +33,7 @@ let audioQueue=[],audioIndex=-1,playVersion=0,recordedReference=null,advanceTime
 // another song starting on its own.
 let pickedId=null;
 let playController=null,skipTimer=null,watchdog,failStreak=0,audioUnlocked=false,resumeAt=0,fixingDuration=false;
-let playbackWanted=false,stallTimer=null,recoveryAttempts=0,lastPlaybackTime=0,recoveryInFlight=false;
+let playbackWanted=false,stallTimer=null,recoveryAttempts=0,recoveredAt=0,lastPlaybackTime=0,recoveryInFlight=false;
 let autoplay=(()=>{try{return localStorage.getItem('ivox-autoplay')!=='0'}catch{return true}})(),radioTried=new Set(),freshRetried=new Set(),radioPromise=null,radioQueue=null,radioController=null,transitionIntent=0,queueFinished=false,nearEnd=false,loadingSince=0;
 // Repeat: 'off' | 'all' (the queue starts again) | 'one' (the same song again).
 let repeatMode=(()=>{try{const v=localStorage.getItem('ivox-repeat');return ['all','one'].includes(v)?v:'off'}catch{return 'off'}})();
@@ -166,11 +166,12 @@ window.preloadOnline=()=>{if(!onlineLoaded)refreshOnline(()=>{})};
 async function discover(){
   await ensureOnline(()=>{if(location.pathname==='/')drawRecent()});if(location.pathname!=='/'||!me)return;
   shell(`<div class="discover-heading"><p class="muted">Tu próxima canción está ahí fuera</p><h1>¿Qué quieres escuchar?</h1><p>Busca un artista, una canción o algo que cambie tu día.</p></div>
-    <form id="online-search" class="online-search" role="search"><label class="sr-only" for="online-query">Buscar música online</label><input id="online-query" name="q" type="search" maxlength="120" minlength="2" placeholder="Artista o canción, por ejemplo Feid" value="${esc(searchView.query)}" required autocomplete="off" role="combobox" aria-autocomplete="list" aria-controls="suggest" aria-expanded="false"><button class="primary">Buscar</button><div id="suggest" class="suggest" role="listbox" aria-label="Sugerencias" hidden></div></form>
-    <div class="search-options"><label>Buscar<select id="search-filter"><option value="songs">Canciones</option><option value="artists">Artistas</option></select></label><label>Fuente<select id="search-source"><option value="auto">Catálogo musical · automático</option><option value="ytmusic">YouTube Music</option><option value="youtube">YouTube · respaldo</option><option value="piped">Piped</option><option value="audius">Audius · independiente</option></select></label><span class="muted">Audio online · Tus listas privadas en Ivox-Astra</span></div>
+    <form id="online-search" class="online-search" role="search"><label class="sr-only" for="online-query">Buscar música online</label><input id="online-query" name="q" type="search" maxlength="120" minlength="2" placeholder="Artista o canción" value="${esc(searchView.query)}" required autocomplete="off" role="combobox" aria-autocomplete="list" aria-controls="suggest" aria-expanded="false"><button class="primary">Buscar</button><div id="suggest" class="suggest" role="listbox" aria-label="Sugerencias" hidden></div></form>
+    <details class="search-options"><summary>Filtros de búsqueda</summary><label>Buscar<select id="search-filter"><option value="songs">Canciones</option><option value="artists">Artistas</option></select></label><label>Fuente<select id="search-source"><option value="auto">Catálogo musical · automático</option><option value="ytmusic">YouTube Music</option><option value="youtube">YouTube · respaldo</option><option value="piped">Piped</option><option value="audius">Audius · independiente</option></select></label><span class="muted">Audio online · Tus listas privadas en Ivox-Astra</span></details>
     <div class="recent-heading"><h2>Búsquedas recientes</h2>${onlineData.recent.length?'<button id="clear-recent">Borrar</button>':''}</div><div id="recent-searches" class="tools"></div>
     <div class="quick-access"><a href="/library" data-nav>♡ Tus favoritos</a><a href="/library?section=later" data-nav>◷ Escuchar después</a><a href="/library?section=playlists" data-nav>♫ Tus playlists</a></div>
-    <section aria-label="Resultados de búsqueda"><div id="search-results" aria-live="polite"></div></section><p class="provider-note">La fuente aparece en cada resultado. La disponibilidad y las versiones publicadas dependen de cada proveedor.</p>`);
+    <section aria-label="Resultados de búsqueda"><div id="search-results" aria-live="polite"></div></section><p class="provider-note">La fuente aparece en cada resultado o en su menú de opciones. La disponibilidad y las versiones publicadas dependen de cada proveedor.</p>`);
+  $('.search-options').open=matchMedia('(min-width: 761px)').matches||searchView.source!=='auto'||searchView.filter==='artists';
   $('#search-source').value=searchView.source;
   $('#search-filter').value=searchView.filter||'songs';
   $('#online-search').onsubmit=e=>{e.preventDefault();closeSuggest();runSearch($('#online-query').value,false,$('#search-source').value)};
@@ -258,7 +259,7 @@ function suggestKeys(e){
 }
 document.addEventListener('pointerdown',e=>{if(!e.target.closest('#online-search'))closeSuggest()});
 function bindClearRecent(){if($('#clear-recent'))$('#clear-recent').onclick=()=>perform(async()=>{await api('/api/online/recent','DELETE');onlineData.recent=[];drawRecent()})}
-function drawRecent(){const el=$('#recent-searches');if(!el)return;const head=$('.recent-heading');if(head&&!$('#clear-recent')!==!onlineData.recent.length){head.innerHTML='<h2>Búsquedas recientes</h2>'+(onlineData.recent.length?'<button id="clear-recent">Borrar</button>':'');bindClearRecent()}el.innerHTML=onlineData.recent.length?onlineData.recent.map(q=>`<button data-recent="${esc(q)}">${esc(q)}</button>`).join(''):'<p class="muted">Tus búsquedas aparecerán aquí.</p>';el.querySelectorAll('button').forEach(b=>b.onclick=()=>{$('#online-query').value=b.dataset.recent;runSearch(b.dataset.recent,false,$('#search-source').value)})}
+function drawRecent(){const el=$('#recent-searches');if(!el)return;const head=$('.recent-heading');if(head&&!$('#clear-recent')!==!onlineData.recent.length){head.innerHTML='<h2>Búsquedas recientes</h2>'+(onlineData.recent.length?'<button id="clear-recent">Borrar</button>':'');bindClearRecent()}$('.recent-heading').hidden=el.hidden=!onlineData.recent.length;el.innerHTML=onlineData.recent.length?onlineData.recent.map(q=>`<button data-recent="${esc(q)}">${esc(q)}</button>`).join(''):'<p class="muted">Tus búsquedas aparecerán aquí.</p>';el.querySelectorAll('button').forEach(b=>b.onclick=()=>{$('#online-query').value=b.dataset.recent;runSearch(b.dataset.recent,false,$('#search-source').value)})}
 
 // Artist profiles. "34.5M" from YouTube Music reads as "34,5 M" in Spanish.
 function count(value){
@@ -286,14 +287,20 @@ function bindArtist(root,a){
 }
 function drawSearch(){
   const el=$('#search-results');if(!el||location.pathname!=='/')return;
+  // While searching, results sit right under the field instead of below the welcome page.
+  el.closest('.content')?.classList.toggle('is-searching',Boolean(searchView.query));
+  // Rows already on screen must not fade in again when the artist profile arrives.
+  el.classList.toggle('settled',Boolean(el.querySelector('#online-results .video-row')));
   if(searchView.loading&&!searchView.items.length){el.innerHTML=(searchView.artist===undefined?'<div class="artist-hero skeleton" aria-hidden="true"></div>':'')+'<div class="empty" role="status">Buscando música online…</div>';return}
   if(searchView.error){el.innerHTML=`<div class="empty error-state"><h2>No se pudo completar la búsqueda</h2><p>${esc(searchView.error.message)}</p><div class="tools"><button id="retry-search">Volver a intentar</button><button id="try-audius">Buscar en Audius</button></div></div>`;$('#retry-search').onclick=()=>runSearch(searchView.query,false,searchView.source);$('#try-audius').onclick=()=>{$('#search-source').value='audius';runSearch(searchView.query,false,'audius')};return}
   if(!searchView.query){drawHome(el);return}
   const artists=searchView.artists||[],kind=searchView.filter||'songs',labels={ytmusic:'YouTube Music',youtube:'YouTube Data API',piped:'Piped',audius:'Audius'};
   const artistCards=artists.length?artists.map(a=>`<article class="video-row artist-row"><div class="video-art round">${a.thumbnail?`<img src="${esc(a.thumbnail)}" alt="" loading="lazy">`:'♫'}</div><div class="video-info"><h3>${esc(a.name)}</h3><p>${esc(a.source)}</p></div>${/^UC[\w-]{22}$/.test(a.id)?`<a class="button-link" href="/artist/${esc(a.id)}" data-artist-open data-artist="${esc(a.name)}">Ver artista</a>`:`<button data-artist="${esc(a.name)}">Ver canciones</button>`}</article>`).join(''):'<div class="empty"><h2>No se encontraron artistas</h2><p>Prueba otro nombre o busca canciones.</p></div>';
   // The profile of the artist the query names comes first, then the songs.
-  const songs=kind==='songs',profile=songs&&searchView.artist?artistHero(searchView.artist)+artistSections(searchView.artist):songs&&searchView.artist===undefined?'<div class="artist-hero skeleton" aria-hidden="true"></div>':'';
-  el.innerHTML=`${profile}<div class="results-heading"><h2>${songs&&searchView.artist?'Canciones':`Resultados para «${esc(searchView.query)}»`}</h2><small>${kind==='artists'?artists.length+' artistas':searchView.items.length+' canciones'} · ${esc(labels[searchView.resolved]||searchView.resolved)}</small></div>${searchView.notice?`<p class="source-notice" role="status">${esc(searchView.notice)}</p>`:''}<div id="online-results">${kind==='artists'?artistCards:videoCards(searchView.items)}</div>${searchView.next?'<button id="more-results" class="load-more">Mostrar más resultados</button>':''}`;
+  const songs=kind==='songs',profile=songs&&searchView.artist?artistHero(searchView.artist)+artistSections(searchView.artist):'';
+  // A profile that arrives after the songs goes below them: rows never move under a finger.
+  if(songs&&searchView.artist===undefined)searchView.lateArtist=true;const late=searchView.lateArtist;
+  el.innerHTML=`${late?'':profile}<div class="results-heading"><h2>${songs&&searchView.artist&&!late?'Canciones':`Resultados para «${esc(searchView.query)}»`}</h2><small>${kind==='artists'?artists.length+' artistas':searchView.items.length+' canciones'} · ${esc(labels[searchView.resolved]||searchView.resolved)}</small></div>${searchView.notice?`<p class="source-notice" role="status">${esc(searchView.notice)}</p>`:''}<div id="online-results">${kind==='artists'?artistCards:videoCards(searchView.items)}</div>${searchView.next?'<button id="more-results" class="load-more">Mostrar más resultados</button>':''}${late?profile:''}`;
   el.querySelectorAll('button[data-artist]').forEach(b=>b.onclick=()=>{$('#online-query').value=b.dataset.artist;$('#search-filter').value='songs';$('#search-source').value='ytmusic';runSearch(b.dataset.artist,false,'ytmusic','songs')});
   if(songs&&searchView.artist)bindArtist(el,searchView.artist);else el.querySelectorAll('[data-artist-open]').forEach(openLink);
   bindVideoCards($('#online-results'),searchView.items);if($('#more-results'))$('#more-results').onclick=()=>runSearch(searchView.query,true,searchView.resolved);
@@ -305,12 +312,16 @@ async function runSearch(value,more=false,source='auto',kind=$('#search-filter')
   // undefined = profile pending, null = the query does not name an artist.
   const artist=more?searchView.artist:kind==='songs'&&['auto','ytmusic'].includes(source)?undefined:null;
   searchView={query,source,filter:kind,items:previous,artists:previousArtists,artist,next:null,resolved:source,error:null,loading:true,notice};drawSearch();
+  // Close the phone keyboard (it covered the results) and start at the top of them.
+  if(!more){if(matchMedia('(pointer: coarse)').matches)$('#online-query')?.blur();if(scrollY>0)scrollTo(0,0)}
   // The profile is looked up in parallel and slots in above the songs when it arrives.
-  if(artist===undefined)api('/api/online/artist?q='+encodeURIComponent(query),'GET',undefined,{signal}).then(r=>r.artist,e=>e.name==='AbortError'?undefined:null).then(found=>{if(version!==searchVersion||found===undefined)return;searchView.artist=found;if(found)prefetchAudio(found.songs.slice(0,2));if(!searchView.loading||searchView.error)drawSearch()});
+  let profile;if(artist===undefined)profile=api('/api/online/artist?q='+encodeURIComponent(query),'GET',undefined,{signal}).then(r=>r.artist,e=>e.name==='AbortError'?undefined:null).then(found=>{if(version!==searchVersion||found===undefined)return;searchView.artist=found;if(found)prefetchAudio(found.songs.slice(0,2));if(!searchView.loading||searchView.error)drawSearch()});
   try{
     const result=await api('/api/online/search?q='+encodeURIComponent(query)+'&source='+source+'&filter='+kind+(page?'&page='+encodeURIComponent(page):''),'GET',undefined,{signal});
+    // The profile usually follows within half a second: wait briefly so it can go on top.
+    if(profile&&searchView.artist===undefined)await Promise.race([profile,new Promise(r=>setTimeout(r,700))]);
     if(version!==searchVersion||location.pathname!=='/')return;
-    searchView={query,source,filter:kind,resolved:result.source,items:[...new Map([...previous,...result.items].map(v=>[v.id,v])).values()],artists:[...new Map([...previousArtists,...(result.artists||[])].map(v=>[v.id,v])).values()],artist:searchView.artist,next:result.next_page,error:null,loading:false,notice:result.notice||notice};
+    searchView={query,source,filter:kind,lateArtist:more&&searchView.lateArtist,resolved:result.source,items:[...new Map([...previous,...result.items].map(v=>[v.id,v])).values()],artists:[...new Map([...previousArtists,...(result.artists||[])].map(v=>[v.id,v])).values()],artist:searchView.artist,next:result.next_page,error:null,loading:false,notice:result.notice||notice};
     drawSearch();
     // On phones the results start below the fold: bring the artist profile / first songs into view.
     const results=$('#search-results');if(!more&&results&&results.getBoundingClientRect().top>innerHeight*.6)results.scrollIntoView({behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth',block:'start'});
@@ -331,12 +342,14 @@ async function artistPage(){
 }
 function videoCards(items,playlist=null){
   if(!items.length)return '<div class="empty"><h2>No hay canciones aquí todavía</h2><p>Prueba otra búsqueda o fuente y guarda lo que te guste.</p><a href="/" class="text-link" data-discover>Descubrir música</a></div>';
-  return items.map(v=>{const s=savedVideo(v.id);return `<article class="video-row" data-video="${esc(v.id)}"><div class="video-art">${v.thumbnail?`<img src="${esc(v.thumbnail)}" alt="" loading="lazy" width="120" height="90">`:'<span aria-hidden="true">♫</span>'}<span class="duration">${duration(v.duration)}</span></div><div class="video-info"><h3>${esc(v.title)}</h3><p>${esc(v.channel)} <span class="source-badge">${esc(v.source||v.provider)}</span>${window.offlineHas?.(v.id)?'<span class="offline-badge" title="Disponible sin conexión" aria-label="Disponible sin conexión">↓</span>':''}</p></div><div class="video-actions"><button class="primary" data-online-play="${v.id}" aria-label="Reproducir ${esc(v.title)}">▶ Play</button><button data-online-fav="${v.id}" aria-label="${s.favorite?'Quitar de':'Añadir a'} favoritos de Ivox-Astra" aria-pressed="${!!s.favorite}">${s.favorite?'♥':'♡'}</button><button data-online-menu="${v.id}" aria-label="Opciones de ${esc(v.title)}">•••</button>${playlist?`<button data-online-remove="${v.id}" aria-label="${playlist==='downloads'?'Quitar de descargas':'Quitar de playlist'}">×</button>`:''}</div></article>`}).join('');
+  return items.map(v=>{const s=savedVideo(v.id);return `<article class="video-row" data-video="${esc(v.id)}"><div class="video-art">${v.thumbnail?`<img src="${esc(v.thumbnail)}" alt="" loading="lazy" width="120" height="90">`:'<span aria-hidden="true">♫</span>'}${v.duration>0?`<span class="duration">${duration(v.duration)}</span>`:''}</div><div class="video-info"><h3>${esc(v.title)}</h3><p>${esc(v.channel)}${v.duration>0?` <span class="row-duration">· ${duration(v.duration)}</span>`:''} <span class="source-badge">${esc(v.source||v.provider)}</span>${window.offlineHas?.(v.id)?'<span class="offline-badge" title="Disponible sin conexión" aria-label="Disponible sin conexión">↓</span>':''}</p></div><div class="video-actions"><button class="primary" data-online-play="${v.id}" aria-label="Reproducir ${esc(v.title)}">▶ Play</button><button data-online-fav="${v.id}" aria-label="${s.favorite?'Quitar de':'Añadir a'} favoritos de Ivox-Astra" aria-pressed="${!!s.favorite}">${s.favorite?'♥':'♡'}</button><button data-online-menu="${v.id}" aria-label="Opciones de ${esc(v.title)}">•••</button>${playlist?`<button data-online-remove="${v.id}" aria-label="${playlist==='downloads'?'Quitar de descargas':'Quitar de playlist'}">×</button>`:''}</div></article>`}).join('');
 }
 function bindVideoCards(root,items,playlist=null){
   if(!root)return;
   root.querySelectorAll('[data-discover]').forEach(a=>a.onclick=e=>{e.preventDefault();history.pushState({},'','/');render().catch(e=>notify(e.message))});
   root.querySelectorAll('[data-online-play]').forEach(b=>b.onclick=()=>{const id=b.dataset.onlinePlay;if(audioQueue[audioIndex]?.id===id&&!$('#online-player').hidden){toggleOnline();return}playList(items,items.findIndex(v=>v.id===id))});
+  // The whole row plays, not only its button.
+  root.querySelectorAll('.video-row[data-video]').forEach(row=>row.addEventListener('click',e=>{if(!e.target.closest('button,a'))row.querySelector('[data-online-play]')?.click()}));
   // pointerdown fires ~100-300 ms before click: one more head start for the resolver.
   root.querySelectorAll('.video-row[data-video]').forEach(row=>{const warm=()=>prefetchAudio([videoById(row.dataset.video)]);row.addEventListener('pointerenter',warm,{once:true});row.addEventListener('pointerdown',warm,{once:true,passive:true})});
   if(root.querySelector('.video-row'))prefetchAudio(items.slice(0,3));syncCards();
@@ -358,8 +371,9 @@ async function setFavorite(v,value,origin){
 }
 function externalLink(v){if(v.provider==='piped'&&onlineStatus?.allow_youtube_external)return `<a class="text-link" href="https://www.youtube.com/watch?v=${esc(v.provider_id)}" target="_blank" rel="noopener">Abrir en YouTube (fuera de Ivox-Astra)</a>`;if(v.provider==='audius')return `<a class="text-link" href="https://audius.co/tracks/${esc(v.provider_id)}" target="_blank" rel="noopener">Abrir en Audius</a>`;return ''}
 function onlineOptions(v){
-  if(!v)return;const s=savedVideo(v.id);openDialog(`<h2>${esc(v.title)}</h2><p class="muted">${esc(v.channel)} · ${esc(v.source)}</p><div class="option-list"><button id="play-next">Reproducir a continuación</button><button id="enqueue">Añadir a la cola</button>${v.provider==='piped'?'<button id="start-radio">◉ Iniciar radio de esta canción</button>':''}<button id="save-later">${s.later?'Quitar de':'Guardar en'} escuchar después</button><button id="to-playlist">Guardar en playlist</button>${v.provider!=='local'?'<button id="share-song">↗ Compartir canción</button>':''}${v.provider!=='local'?`<button id="offline-toggle">${offline.has(v.id)?'✓ Disponible sin conexión · quitar':'↓ Guardar sin conexión'}${offline.premium()?'':' <span class="pill">Premium</span>'}</button>`:''}${externalLink(v)}</div>`);
+  if(!v)return;const s=savedVideo(v.id);openDialog(`<h2>${esc(v.title)}</h2><p class="muted">${esc(v.channel)} · ${esc(v.source)}</p><div class="option-list">${v.provider!=='local'?`<button id="option-fav">${s.favorite?'♥ Quitar de favoritos':'♡ Añadir a favoritos'}</button>`:''}<button id="play-next">Reproducir a continuación</button><button id="enqueue">Añadir a la cola</button>${v.provider==='piped'?'<button id="start-radio">◉ Iniciar radio de esta canción</button>':''}<button id="save-later">${s.later?'Quitar de':'Guardar en'} escuchar después</button><button id="to-playlist">Guardar en playlist</button>${v.provider!=='local'?'<button id="share-song">↗ Compartir canción</button>':''}${v.provider!=='local'?`<button id="offline-toggle">${offline.has(v.id)?'✓ Disponible sin conexión · quitar':'↓ Guardar sin conexión'}${offline.premium()?'':' <span class="pill">Premium</span>'}</button>`:''}${externalLink(v)}</div>`);
   if($('#offline-toggle'))$('#offline-toggle').onclick=()=>{dialog.close();offline.has(v.id)?perform(()=>offline.remove(v.id)):offline.add([v])};
+  if($('#option-fav'))$('#option-fav').onclick=()=>{dialog.close();perform(()=>setFavorite(v,!savedVideo(v.id).favorite))};
   $('#play-next').onclick=()=>{dialog.close();notify(enqueue([v],true)?'Reproduciendo «'+v.title+'».':'Sonará a continuación.')};
   $('#enqueue').onclick=()=>{dialog.close();notify(enqueue([v])?'Reproduciendo «'+v.title+'».':'Añadido a la cola.')};
   if($('#start-radio'))$('#start-radio').onclick=()=>{dialog.close();startRadio(v)};
@@ -373,7 +387,8 @@ function pickOnlinePlaylist(v){
 }
 async function onlineLibrary(fresh=false){
   if(fresh)await onlineState();else await ensureOnline(()=>{if(location.pathname==='/library')drawOnlineLibrary()});if(location.pathname!=='/library'||!me)return;const section=new URLSearchParams(location.search).get('section');if(section)onlineSection=section;
-  shell(`<div class="topline"><div><p class="muted">Tu espacio en Ivox-Astra</p><h1>Mi biblioteca</h1><p>Guarda lo que te mueve. Escúchalo desde cualquier dispositivo.</p></div><button id="new-online-playlist" class="primary">Nueva playlist</button></div><div class="library-tabs" role="group" aria-label="Colecciones"><button data-section="favorites">♡ Favoritos</button><button data-section="later">◷ Escuchar después</button><button data-section="history">Historial</button><button data-section="playlists">Playlists</button><button data-section="downloads">↓ Descargas</button></div><div id="online-library-content"></div><p class="provider-note">Referencias privadas de Ivox-Astra. Las descargas sin conexión se guardan solo en este dispositivo.</p>`);
+  shell(`<div class="topline"><div><p class="muted">Tu espacio en Ivox-Astra</p><h1>Mi biblioteca</h1><p>Guarda lo que te mueve. Escúchalo desde cualquier dispositivo.</p></div><div class="tools"><button id="import-playlist">Importar de Spotify</button><button id="new-online-playlist" class="primary">Nueva playlist</button></div></div><div class="library-tabs" role="group" aria-label="Colecciones"><button data-section="favorites">♡ Favoritos</button><button data-section="later">◷ Escuchar después</button><button data-section="history">Historial</button><button data-section="playlists">Playlists</button><button data-section="downloads">↓ Descargas</button></div><div id="online-library-content"></div><p class="provider-note">Referencias privadas de Ivox-Astra. Las descargas sin conexión se guardan solo en este dispositivo.</p>`);
+  $('#import-playlist').onclick=()=>importPlaylist();
   $('#new-online-playlist').onclick=()=>textForm('Nueva playlist','Nombre',async name=>{const p=await api('/api/playlists','POST',{name});onlineSection=p.id;history.replaceState({},'','/library');await onlineLibrary(true)});document.querySelectorAll('[data-section]').forEach(b=>b.onclick=()=>{onlineSection=b.dataset.section;history.replaceState({},'','/library');drawOnlineLibrary()});drawOnlineLibrary();
 }
 function drawOnlineLibrary(){
@@ -398,7 +413,7 @@ function beginPlayback(){
   if(radioQueue&&radioQueue!==audioQueue){radioController?.abort();radioPromise=null;radioQueue=null}
   playController?.abort();playController=new AbortController();window.IVoxPlayerControls.cancelSeek();
   clearTimeout(advanceTimer);clearTimeout(skipTimer);skipTimer=null;clearTimeout(watchdog);
-  clearTimeout(stallTimer);stallTimer=null;playbackWanted=false;recoveryAttempts=0;lastPlaybackTime=0;recoveryInFlight=false;
+  clearTimeout(stallTimer);stallTimer=null;playbackWanted=false;recoveryAttempts=0;lastPlaybackTime=0;recoveredAt=0;recoveryInFlight=false;
   resumeAt=0;fixingDuration=false;queueFinished=false;nearEnd=false;return {version:++playVersion,signal:playController.signal};
 }
 function showTrack(item){
@@ -605,7 +620,7 @@ function recoverCurrent(){
   if(recoveryInFlight)return playbackWanted;
   if(!playbackWanted||!src||src==='/silence.wav'||recoveryAttempts>=2||!audioQueue[audioIndex])return false;
   recoveryInFlight=true;recoveryAttempts++;clearStall();clearTimeout(watchdog);resolutionBusy=false;
-  resumeAt=onlineAudio.currentTime>0?onlineAudio.currentTime:lastPlaybackTime;
+  resumeAt=onlineAudio.currentTime>0?onlineAudio.currentTime:lastPlaybackTime;recoveredAt=resumeAt;
   const version=playVersion;playerState('loading');$('#playback-status').textContent='Reconectando la misma canción…';
   // Reloading an expired native attempt keeps its failed pinned URL. Renew
   // once per song, preserving both the seek position and the recovery budget.
@@ -720,7 +735,7 @@ setInterval(()=>{
   frozenSince=Date.now();
   if(nearTrackEnd())onlineAudio.onended();else if(stallTimer===null)onlineAudio.onwaiting();
 },1000);
-onlineAudio.addEventListener('seeked',()=>{lastPlaybackTime=onlineAudio.currentTime});
+onlineAudio.addEventListener('seeked',()=>{lastPlaybackTime=recoveredAt=onlineAudio.currentTime});
 window.addEventListener('online',()=>{if(playbackWanted&&$('#online-player').dataset.state==='loading'&&lastPlaybackTime>.25)recoverCurrent()});
 onlineAudio.oncanplay=()=>{if(!onlineAudio.paused&&$('#online-player').dataset.state==='loading'&&onlineAudio.readyState>=3)playerState('playing')};
 // Use catalogue metadata when Safari reports an unreliable streamed duration.
@@ -745,6 +760,9 @@ onlineAudio.ontimeupdate=onlineAudio.ondurationchange=onlineAudio.onprogress=()=
   // Some browsers (Safari) can skip or misorder 'playing': audible progress means it plays.
   if(!onlineAudio.paused&&onlineAudio.readyState>=3&&onlineAudio.currentTime>lastPlaybackTime+.05&&$('#online-player').dataset.state==='loading'&&!recoveryInFlight)onlineAudio.onplaying();
   if(onlineAudio.readyState>=2)lastPlaybackTime=onlineAudio.currentTime;
+  // Ten more seconds of music mean the recovery worked: a later cut in the same song gets
+  // the full set of retries again instead of skipping to the next one.
+  if(!recoveryInFlight&&!onlineAudio.seeking&&onlineAudio.currentTime-recoveredAt>10){recoveryAttempts=0;freshRetried.delete(audioQueue[audioIndex]?.id)}
   // 30 s before the end the next song is resolved (and the radio fetched) so it starts at once.
   if(!nearEnd&&total>0&&total-onlineAudio.currentTime<30&&!onlineAudio.paused){nearEnd=true;prefetchedReset(audioQueue[audioIndex+1]);prefetchNext();ensureRadio()}
   // Safari can report a stream far longer than the song (HE-AAC at twice its length): past

@@ -96,12 +96,20 @@ class Client:
         try: self.pipeline([{'type': 'execute', 'stmt': {'sql': 'SELECT 1'}}, {'type': 'close'}])
         except sqlite3.Error: pass
 
+    READ_SECONDS = 3
+
     def pipeline(self, requests, baton=None):
+        # A read that stalls is asked again on a new connection after 3 s instead of
+        # leaving the app waiting; writes keep the full timeout.
+        reads = not baton and all(r['type'] == 'close' or (r['type'] == 'execute' and r['stmt']['sql'].lstrip()[:6].upper() == 'SELECT') for r in requests)
         body = json.dumps({'baton': baton, 'requests': requests})
         for attempt in (0, 1):
             # Inside a transaction a retry is unsafe, so it never rides a possibly stale socket.
             conn = self.acquire(fresh=attempt > 0, idle=5 if baton else self.IDLE_SECONDS)
             try:
+                limit = self.READ_SECONDS if reads and not attempt else 12
+                conn.timeout = limit
+                if getattr(conn, 'sock', None): conn.sock.settimeout(limit)
                 conn.request('POST', '/v2/pipeline', body, self.headers)
                 response = conn.getresponse(); raw = response.read()
                 self.release(conn)

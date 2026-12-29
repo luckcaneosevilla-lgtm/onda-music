@@ -13,5 +13,8 @@
   document.addEventListener('click',event=>{if(!event.target.closest('.logo'))return;const now=performance.now();taps=now-lastTap<1800?taps+1:1;lastTap=now;if(taps===5){event.preventDefault();event.stopImmediatePropagation();taps=0;show()}},true);
   document.addEventListener('keydown',event=>{if(event.key==='Escape'&&panel)panel.hidden=true});
   const dismiss=()=>{const splash=document.querySelector('#ivox-splash');if(!splash)return;splash.classList.add('is-ready');setTimeout(()=>splash.remove(),400)};
-  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',dismiss,{once:true});else dismiss();
+  // The splash leaves when there is something to see, never to a black page. boot.css
+  // still hides it after 12 s if nothing arrives.
+  const settle=()=>{const root=document.querySelector('#app');if(!root||root.childElementCount){dismiss();return}const watch=new MutationObserver(()=>{if(root.childElementCount){watch.disconnect();dismiss()}});watch.observe(root,{childList:true})};
+  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',settle,{once:true});else settle();
 })();

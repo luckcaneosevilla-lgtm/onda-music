@@ -45,7 +45,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
     if(document.hidden||checking)return;checking=true;
     try{const r=await fetch('/version.json',{cache:'no-store'});if(!r.ok)return;const {version,release:availableRelease}=await r.json();if(typeof version!=='string')return;
       if(version!==loaded){updateReady=true;button.textContent='Recargar ahora';button.hidden=false;text.textContent='Nueva actualización disponible · Ivox-Astra '+(typeof availableRelease==='string'?availableRelease:release);notice.hidden=false}
-      else{notice.hidden=true;const previous=localStorage.getItem('ivox:last-version');if(previous!==loaded){text.textContent='Actualización instalada · Ivox-Astra '+release;notice.hidden=false;button.textContent='Entendido';button.hidden=false}localStorage.setItem('ivox:last-version',loaded)}
+      else{notice.hidden=true;const previous=localStorage.getItem('ivox:last-version');if(previous&&previous!==loaded){setTimeout(()=>{if(!updateReady)notice.hidden=true},6000);text.textContent='Actualización instalada · Ivox-Astra '+release;notice.hidden=false;button.textContent='Entendido';button.hidden=false}localStorage.setItem('ivox:last-version',loaded)}
     }catch{}finally{checking=false}
   }
   document.addEventListener('visibilitychange',check);window.addEventListener('online',check);setInterval(check,60000);check();

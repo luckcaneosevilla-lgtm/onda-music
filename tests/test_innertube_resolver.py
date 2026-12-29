@@ -127,8 +127,30 @@ class InnerTubeTests(unittest.TestCase):
     def test_short_song_or_slow_check_keeps_the_stream(self):
         item={'url':URL+'&clen=900000','user_agent':'x'}
         with patch('innertube_resolver.get_response',side_effect=TimeoutError()) as get:
-            self.assertFalse(InnerTubeResolver.truncated(item));get.assert_not_called()
-            self.assertFalse(InnerTubeResolver.truncated(dict(item,url=URL+'&clen=4000000')));get.assert_called_once()
+            self.assertEqual(InnerTubeResolver.coverage(item),'unknown');get.assert_not_called()
+            self.assertEqual(InnerTubeResolver.coverage(dict(item,url=URL+'&clen=4000000')),'unknown');get.assert_called_once()
+
+    def long_song(self):
+        data=payload();data['streamingData']['adaptiveFormats'][0]['url']=URL+'&clen=4000000'
+        return (200,json.dumps(data).encode())
+
+    def test_slow_check_prefers_a_proven_client_and_is_not_remembered(self):
+        resolver=InnerTubeResolver(preferred='VISIONOS');resolver.visitor='v';resolver.visitor_expires=time.monotonic()+1800
+        with patch.object(resolver,'request',return_value=self.long_song()),\
+             patch.object(resolver,'coverage',side_effect=['unknown','full']):
+            self.assertEqual(resolver.resolve(VID)['client'],'IOS_PRODUCER')
+        self.assertNotIn('VISIONOS',resolver.verified);self.assertEqual(resolver.preferred,'IOS_PRODUCER')
+
+    def test_unproven_stream_is_the_last_resort(self):
+        resolver=InnerTubeResolver();resolver.visitor='v';resolver.visitor_expires=time.monotonic()+1800
+        with patch.object(resolver,'request',return_value=self.long_song()),patch.object(resolver,'coverage',side_effect=['unknown','cut','cut','cut']):
+            self.assertEqual(resolver.resolve(VID)['client'],'IOS_PRODUCER')
+
+    def test_proven_client_is_not_checked_per_song_until_a_listener_recovers(self):
+        resolver=InnerTubeResolver();resolver.visitor='v';resolver.visitor_expires=time.monotonic()+1800
+        with patch.object(resolver,'request',return_value=self.long_song()),patch.object(resolver,'coverage',return_value='full') as check:
+            resolver.resolve(VID);resolver.cache.clear();resolver.resolve(VID);check.assert_called_once()
+            resolver.refresh(VID);resolver.resolve(VID);self.assertEqual(check.call_count,2)
 
     def test_visitor_expiry_and_rejected_token_single_refresh(self):
         resolver=InnerTubeResolver();resolver.visitor='expired';resolver.visitor_expires=0

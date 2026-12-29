@@ -42,7 +42,7 @@ class InnerTubeResolver:
         self.connections=queue.LifoQueue(maxsize=4);self.visitor_lock=threading.Lock()
         self.visitor=None;self.visitor_expires=0;self.visitor_retry=0
         self.preferred=preferred if preferred in {p[0]['clientName'] for p in PROFILES} else 'IOS_PRODUCER'
-        self.refreshes={}
+        self.refreshes={};self.verified={};self.cut={}
         self.context=secure_context()
 
     def request(self,method,path,body=None,headers=None):
@@ -118,28 +118,29 @@ class InnerTubeResolver:
         return None
 
     @staticmethod
-    def truncated(item):
-        """True when YouTube refuses this URL's bytes after the first MiB.
+    def coverage(item):
+        """Does YouTube serve this URL after the first MiB? 'full', 'cut' or 'unknown'.
 
-        Such a URL starts playing and then dies seconds later, so the song was
-        skipped. Any answer but 206 rejects it; only a slow check accepts the URL.
+        A cut URL starts playing and then dies seconds later, so the song was
+        skipped. 'unknown' (a slow check, or a song that fits in the first MiB)
+        is usable but proves nothing about the client.
         """
         try:total=int(parse_qs(urlparse(item['url']).query).get('clen',['0'])[0])
-        except ValueError:return False
-        if total<=FREE_BYTES:return False
+        except ValueError:return 'unknown'
+        if total<=FREE_BYTES:return 'unknown'
         url=item['url'];connection=None
         try:
             for _ in range(3):
-                if not YtDlpResolver.allowed(url):return True
+                if not YtDlpResolver.allowed(url):return 'cut'
                 connection,response=get_response(url,{'Range':f'bytes={FREE_BYTES}-{FREE_BYTES+1}','User-Agent':item['user_agent']},timeout=1)
                 if response.status in (301,302,303,307,308):
                     url=urljoin(url,response.getheader('Location',''));connection.close();connection=None;continue
-                return response.status!=206
-        except TimeoutError:return False
+                return 'full' if response.status==206 else 'cut'
+        except TimeoutError:return 'unknown'
         except (OSError,http.client.HTTPException,ValueError,ProviderError):pass
         finally:
             if connection:connection.close()
-        return True
+        return 'cut'
 
     def resolve(self,video_id):
         """Coalesce Play, speculative warming and metadata preparation per song."""
@@ -170,7 +171,9 @@ class InnerTubeResolver:
             if self.failures.get(video_id,0)>time.monotonic():return None
         started=time.perf_counter();item=None;status='visitor_unavailable';client_name=None
         visitor=self.visitor_data(video_id);refreshed=False
-        profiles=sorted(PROFILES,key=lambda p:p[0]['clientName']!=self.preferred)
+        # Clients YouTube cut recently go last, but are never ruled out.
+        profiles=sorted(PROFILES,key=lambda p:(self.cut.get(p[0]['clientName'],0)>time.monotonic(),p[0]['clientName']!=self.preferred))
+        unproven=None
         for client,base_headers in profiles if visitor else []:
             client_name=client['clientName']
             for attempt in range(2):
@@ -183,7 +186,16 @@ class InnerTubeResolver:
                     item=self.select(data,video_id)
                     if item:
                         item.update(client=client_name,user_agent=base_headers['User-Agent'])
-                        if self.truncated(item):item=None;status='truncated_stream'
+                        # The cut depends on the client and this server's IP, not on the song:
+                        # one full check covers the next two minutes of songs.
+                        if self.verified.get(client_name,0)<=time.monotonic():
+                            coverage=self.coverage(item)
+                            if coverage=='full':self.verified[client_name]=time.monotonic()+120
+                            elif coverage=='cut':
+                                self.cut[client_name]=time.monotonic()+600;item=None;status='truncated_stream'
+                            elif 'clen=' in item['url'] and int(parse_qs(urlparse(item['url']).query).get('clen',['0'])[0])>FREE_BYTES:
+                                # Slow check: look for a proven client first, keep this one in reserve.
+                                unproven=unproven or item;item=None;status='unproven_stream'
                     metric('innertube_client',video_id=video_id,client=client_name,status=status,success=bool(item))
                     if item:
                         # The next song starts with the client that really works here.
@@ -195,6 +207,7 @@ class InnerTubeResolver:
                 except (OSError,http.client.HTTPException,ValueError,TypeError,AttributeError):status='network_error'
                 break
             if item or not visitor:break
+        if not item and unproven:item=unproven;client_name=item['client'];status='unproven_stream'
         with self.lock:
             self.cache={k:v for k,v in self.cache.items() if v['expires']>time.time()}
             self.failures={k:v for k,v in self.failures.items() if v>time.monotonic()}
@@ -207,9 +220,11 @@ class InnerTubeResolver:
         metric('innertube_resolve',video_id=video_id,status=status,client=client_name,success=bool(item),resolve_ms=round((time.perf_counter()-started)*1000,2))
         return item
 
-    def invalidate(self,video_id):
+    def invalidate(self,video_id,ban=True):
+        """Forget this URL. ban=False: it played and then broke, so the fast route may retry now."""
         with self.lock:
-            self.cache.pop(video_id,None);self.failures[video_id]=time.monotonic()+30
+            self.cache.pop(video_id,None)
+            if ban:self.failures[video_id]=time.monotonic()+30
 
     def refresh(self,video_id):
         """Explicit recovery may retry the fast route; coalesce parallel listeners."""
@@ -219,6 +234,8 @@ class InnerTubeResolver:
             if self.refreshes.get(video_id,0)>stamp:return False
             if len(self.refreshes)>=500:self.refreshes.pop(next(iter(self.refreshes)))
             self.refreshes[video_id]=stamp+30
+            # A listener had to recover: check the clients again.
+            self.verified.clear()
             self.cache.pop(video_id,None);self.failures.pop(video_id,None)
         return True
 
@@ -239,6 +256,8 @@ class InnerTubeResolver:
                     response.ivox_timings={'source':'innertube','resolve_ms':round((resolved-started)*1000,2),
                                           'upstream_headers_ms':round((time.perf_counter()-resolved)*1000,2),'prefix_hit':False,'client':item.get('client','ANDROID_VR')}
                     self.preferred=item.get('client','ANDROID_VR')
+                    agent=headers['User-Agent']
+                    response.ivox_reopen=lambda start,end,url=url:get_response(url,{'User-Agent':agent,'Range':f'bytes={start}-{end}'},timeout=5)
                     return connection,response,mime if mime.startswith('audio/') else item['mime']
                 break
         except (OSError,http.client.HTTPException,ValueError,ProviderError):pass

@@ -172,3 +172,17 @@ body.sheet-open #notice{z-index:7;bottom:24px}
   .video-art.round{width:72px;min-width:72px;height:72px}
 }
 @media(prefers-reduced-motion:reduce){.artist-banner{animation:none}}
+
+/* Short desktop windows: the cover shrinks so it never covers the header. */
+@media(min-width:861px){
+  .sheet-main{gap:12px}.sheet-stage{width:min(100%,calc(100dvh - 500px),520px);min-width:180px}
+  .sheet-toggles{gap:8px}.chip{padding:6px 12px}
+}
+/* Phones: a compact artist card, so the songs are visible without scrolling. */
+@media(max-width:760px){
+  .artist-hero:not(.full){min-height:0}.artist-hero.skeleton:not(.full){min-height:190px}
+  .artist-hero:not(.full) .artist-hero-body{flex-direction:row;align-items:center;padding:16px;gap:14px}
+  .artist-hero:not(.full) .artist-avatar{width:76px;height:76px}
+  .artist-hero:not(.full) h2{font-size:28px;margin:4px 0 6px}.artist-hero:not(.full) .artist-stats{font-size:12px;margin-bottom:10px}
+  .artist-hero:not(.full) .artist-actions{gap:8px}
+}

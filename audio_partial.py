@@ -160,7 +160,7 @@ class PartialMP4:
 class PartialResponse:
     def __init__(self,representation,start,end,partial):
         self.view=representation;self.offset=start;self.end=end;self.connection=None;self.response=None;self.closed=False;self.source_end=-1
-        self.reconnects=0
+        self.reconnects=0;self.reconnected_at=-1
         self.status=206 if partial else 200
         self.headers={'content-type':'audio/mp4','accept-ranges':'bytes','content-length':str(end-start+1)}
         if partial:self.headers['content-range']=f'bytes {start}-{end}/{representation.total}'
@@ -190,8 +190,11 @@ class PartialResponse:
                 # Resume only the same signed representation at the first byte
                 # not delivered. RangeSource rechecks length and validators.
                 # A changed/forbidden representation must fail immediately.
+                # The limit is per position: a long song may be interrupted many times
+                # (YouTube closes idle connections while the player's buffer is full).
+                if self.offset>self.reconnected_at:self.reconnects=0
                 if str(error)=='partial_continuation_failed' or self.reconnects>=2:raise
-                self.reconnects+=1
+                self.reconnects+=1;self.reconnected_at=self.offset
         self.offset+=len(data);return data
     read=read1
     def close(self):

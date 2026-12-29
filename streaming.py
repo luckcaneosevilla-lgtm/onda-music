@@ -107,6 +107,51 @@ class PrefixResponse:
     def close(self):
         if self.connection:self.connection.close();self.connection=None
 
+class ResumableResponse:
+    """Direct upstream stream that continues at the exact byte after a dropped connection.
+
+    YouTube closes idle connections while a player with a full buffer is not reading.
+    Only the same signed URL with the same total length may continue the song.
+    """
+    def __init__(self,connection,response,opener,start,end,total):
+        self.connection=connection;self.response=response;self.opener=opener
+        self.offset=start;self.end=end;self.total=total;self.failures=0
+        self.status=response.status;self.ivox_timings=getattr(response,'ivox_timings',{})
+        # The first answer describes the whole body; a continuation covers less.
+        self.headers={n:response.getheader(n) for n in ('content-type','content-length','content-range','accept-ranges')}
+    def getheader(self,key,default=None):return self.headers.get(key.lower()) or default
+    def read1(self,size=8192):
+        size=min(size,self.end-self.offset+1)
+        if size<=0:return b''
+        while True:
+            try:
+                if self.response is None:
+                    self.connection,self.response=self.opener(self.offset,self.end)
+                    if self.response.status!=206 or content_range(self.response)!=(self.offset,self.end,self.total):
+                        self.failures=3;raise OSError('audio representation changed during continuation')
+                data=self.response.read1(size)
+                if not data:raise http.client.IncompleteRead(b'')
+                self.offset+=len(data);self.failures=0;return data
+            except (OSError,http.client.HTTPException):
+                self.close();self.failures+=1
+                if self.failures>3:raise
+                time.sleep(.2*(self.failures-1))
+    read=read1
+    def close(self):
+        if self.connection:self.connection.close()
+        self.connection=None;self.response=None
+
+def resumable(connection,response):
+    """(connection, response) of a direct YouTube stream, able to reconnect; others unchanged."""
+    opener=getattr(response,'ivox_reopen',None);bounds=None
+    if not callable(opener) or getattr(response,'status',None) not in (200,206):return connection,response
+    if response.status==206:bounds=content_range(response)
+    else:
+        length=str(response.getheader('Content-Length') or '')
+        if length.isdigit() and int(length):bounds=(0,int(length)-1,int(length))
+    if not bounds:return connection,response
+    stream=ResumableResponse(connection,response,opener,*bounds);return stream,stream
+
 def prefix_response(item,range_header,opener):
     total=item['total'];start=0;end=total-1
     if range_header:

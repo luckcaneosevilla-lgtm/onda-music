@@ -24,7 +24,8 @@ from audio_prepared import PreparedAudioCache
 prepared_audio=PreparedAudioCache(lambda video_id,metadata:audio_router.resolve(video_id,metadata),partial=True,max_bytes=32*1024*1024,job_timeout=8,prefix_bytes=64*1024)
 from audio_playback import NativePlayback
 native_playback=NativePlayback(prepared_audio,refresh=lambda vid:(audio_router.inner.refresh(vid),resolver.refresh(vid)))
-from streaming import metric, requires_audio_proxy, audio_route
+from streaming import metric, requires_audio_proxy, audio_route, resumable
+import playlist_import
 import turso
 
 ROOT = Path(__file__).resolve().parent
@@ -53,7 +54,7 @@ def session_cookie(token):
 # Login/register/logout writes are few and self-contained: as one atomic batch they no
 # longer hold the process-wide write lock for the whole request (a stuck Turso round
 # trip there made every sign-up wait 60 s or more).
-LIGHT_WRITES = re.compile(r'/api/(audio/prefetch|online/items/|online/recent$|online/playlists/[a-f0-9]{32}/items$|login$|register$|logout$)')
+LIGHT_WRITES = re.compile(r'/api/(audio/prefetch|online/items/|online/recent$|online/import/|online/playlists/[a-f0-9]{32}/items$|login$|register$|logout$)')
 TURSO = turso.Client(os.environ['TURSO_DATABASE_URL'], os.environ['TURSO_AUTH_TOKEN']) if os.environ.get('TURSO_DATABASE_URL') and os.environ.get('TURSO_AUTH_TOKEN') else None
 
 def now(): return int(time.time())
@@ -197,9 +198,36 @@ class OndaHTTPServer(ThreadingHTTPServer):
     daemon_threads=False
     block_on_close=True
 
+# A player fills its buffer and then stops reading for minutes: that is a normal
+# listener, not a dead one. A 20 s limit on each write cut the song there.
+REQUEST_SECONDS = 20
+READER_SECONDS = 600
+
 class Handler(BaseHTTPRequestHandler):
     server_version = 'IVOX'
+    body_length = 0; incomplete = False
     def log_message(self, fmt, *args): pass
+    def send_header(self, key, value):
+        if key.lower() == 'content-length': self.body_length = int(value)
+        super().send_header(key, value)
+    def finish(self):
+        super().finish()
+        self.wait_for_reader()
+    def wait_for_reader(self):
+        """Let the other side close first after a large, complete response.
+
+        The hosting proxy (Envoy) drops what it has not read yet when this server
+        closes while a slow listener keeps the proxy waiting: songs lost their tail
+        and the app skipped them. An incomplete response still closes at once, so
+        the player notices and reconnects.
+        """
+        if self.incomplete or self.body_length < 16384: return
+        try:
+            deadline = time.monotonic() + READER_SECONDS
+            while (left := deadline - time.monotonic()) > 0:
+                self.connection.settimeout(left)
+                if not self.connection.recv(4096): return
+        except OSError: pass
     def send(self,status,data,cookie=None):
         raw=json.dumps(data,ensure_ascii=False).encode()
         self.send_response(status); self.headers_common('application/json; charset=utf-8')
@@ -249,7 +277,7 @@ class Handler(BaseHTTPRequestHandler):
     def dispatch(self):
         self.unread_body=0;self.started=time.perf_counter();self.audio_video_id=None;self.audio_request_id=secrets.token_hex(8)
         try:
-            self.connection.settimeout(20)
+            self.connection.settimeout(REQUEST_SECONDS)
             self.unread_body=int(self.headers.get('Content-Length','0'))
             if self.command!='GET':
                 origin=self.headers.get('Origin')
@@ -282,7 +310,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_response(200);self.headers_common('application/json');self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw);return
                 if path=='/youtube-setup':
                     self.send(410,{'error':'La reproducción actual usa Piped y Audius. Consulta README_SECCION_REPRODUCCION.md.'});return
-                static_types={'boot.css':'text/css','boot.js':'text/javascript','release.js':'text/javascript','release.css':'text/css','player-controls.js':'text/javascript','app.js':'text/javascript','online.js':'text/javascript','sheet.js':'text/javascript','home.js':'text/javascript','offline.js':'text/javascript','crossfade.js':'text/javascript','astra.js':'text/javascript','astra.css':'text/css','sheet.css':'text/css','pwa.js':'text/javascript','recover.js':'text/javascript','recover.html':'text/html; charset=utf-8','service-worker.js':'text/javascript','style.css':'text/css','online.css':'text/css','player.css':'text/css','manifest.json':'application/manifest+json','icon-192x192.png':'image/png','icon-512x512.png':'image/png','silence.wav':'audio/wav','fonts/cinzel.woff2':'font/woff2','fonts/inter.woff2':'font/woff2','fonts/OFL.txt':'text/plain; charset=utf-8','index.html':'text/html; charset=utf-8'}
+                static_types={'boot.css':'text/css','boot.js':'text/javascript','release.js':'text/javascript','release.css':'text/css','player-controls.js':'text/javascript','app.js':'text/javascript','online.js':'text/javascript','sheet.js':'text/javascript','home.js':'text/javascript','import.js':'text/javascript','offline.js':'text/javascript','crossfade.js':'text/javascript','astra.js':'text/javascript','astra.css':'text/css','sheet.css':'text/css','pwa.js':'text/javascript','recover.js':'text/javascript','recover.html':'text/html; charset=utf-8','service-worker.js':'text/javascript','style.css':'text/css','online.css':'text/css','player.css':'text/css','manifest.json':'application/manifest+json','icon-192x192.png':'image/png','icon-512x512.png':'image/png','silence.wav':'audio/wav','fonts/cinzel.woff2':'font/woff2','fonts/inter.woff2':'font/woff2','fonts/OFL.txt':'text/plain; charset=utf-8','index.html':'text/html; charset=utf-8'}
                 filename='recover.html' if path=='/recover' else path[1:] if path[1:] in static_types else 'index.html'
                 raw=(ROOT/'web'/filename).read_bytes()
                 if filename=='index.html':
@@ -409,6 +437,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     metadata=provider.metadata(c,['piped:'+video_id]).get('piped:'+video_id)
                     connection,response,mime=audio_router.open(video_id,range_header,metadata)
+                    connection,response=resumable(connection,response)
             except AudioUnavailable as error:
                 # The reason (e.g. upstream_403: YouTube refused this server's IP) is safe to show.
                 reason=re.sub(r'[^A-Za-z0-9_]','',str(error))[:40]
@@ -576,6 +605,17 @@ class Handler(BaseHTTPRequestHandler):
             c.execute('DELETE FROM online_saves WHERE user_id=? AND favorite=0 AND later=0 AND last_played IS NULL',(uid,))
             # The real length lets the player stop at the song's end when it had no catalogue length.
             c.commit();self.send(200,{'duration':resolver.duration(vid.split(':',1)[1])} if b.get('played') and vid.startswith('piped:') else {});return
+        if path=='/api/online/import/read' and method=='POST':
+            url=json.loads(self.body()).get('url');provider.limit('i:'+uid,120)
+            self.send(200,playlist_import.read_link(url));return
+        if path=='/api/online/import/add' and method=='POST':
+            b=json.loads(self.body());tracks=playlist_import.clean(b.get('tracks'))
+            require(c.execute('SELECT 1 FROM playlists WHERE id=? AND user_id=?',(str(b.get('playlist')),uid)).fetchone(),'Playlist no encontrada.',404)
+            provider.limit('i:'+uid,120)
+            items=playlist_import.match(provider.music,tracks);provider.store(c,[i for i in items if i])
+            for item in items:
+                if item:c.execute('INSERT OR IGNORE INTO online_playlist_tracks VALUES(?,?,?)',(b['playlist'],item['id'],now()))
+            c.commit();self.send(200,{'found':[bool(i) for i in items]});return
         m=re.fullmatch(r'/api/online/playlists/([a-f0-9]{32})/items',path)
         if m and method in ('POST','DELETE'):
             require(c.execute('SELECT 1 FROM playlists WHERE id=? AND user_id=?',(m[1],uid)).fetchone(),'Playlist no encontrada.',404)
@@ -598,6 +638,7 @@ class Handler(BaseHTTPRequestHandler):
         sent=0;first_byte_ms=None;outcome='complete';phase='headers'
         timings=getattr(response,'ivox_timings',{})
         next_session_check=time.monotonic()+1
+        self.connection.settimeout(READER_SECONDS)
         try:
             self.send_response(response.status);self.headers_common(mime)
             self.send_header('X-IVOX-Audio-Level',str(level))
@@ -623,7 +664,7 @@ class Handler(BaseHTTPRequestHandler):
             while True:
                 if time.monotonic()>=next_session_check:
                     try:self.session(c)
-                    except Problem:outcome='session_revoked';self.close_connection=True;break
+                    except Problem:outcome='session_revoked';self.close_connection=self.incomplete=True;break
                     next_session_check=time.monotonic()+1
                 # HTTPResponse.read(n) waits for n bytes. read1 returns available
                 # bytes immediately, so slow upstreams cannot delay first sound
@@ -643,12 +684,12 @@ class Handler(BaseHTTPRequestHandler):
                     metric('audio_first_byte',request_id=self.audio_request_id,video_id=getattr(self,'audio_video_id',None),first_byte_ms=first_byte_ms,**timings)
                 sent+=len(chunk)
         except (OSError,http.client.HTTPException):
-            self.close_connection=True;outcome=phase+'_error'
+            self.close_connection=self.incomplete=True;outcome=phase+'_error'
             # A failed prefix continuation must not be served again on the
             # next recovery request. Client skips/disconnects keep valid cache.
             if phase=='upstream_read' and level==1 and self.audio_video_id:
                 prepared_audio.invalidate(self.audio_video_id)
-                audio_router.inner.invalidate(self.audio_video_id)
+                audio_router.inner.invalidate(self.audio_video_id,ban=False)
                 audio_router.prefixes.remove(self.audio_video_id)
                 resolver.invalidate(self.audio_video_id)
         finally:
@@ -715,13 +756,15 @@ class Handler(BaseHTTPRequestHandler):
             status=206
         self.send_response(status); self.headers_common(t['mime']); self.send_header('Accept-Ranges','bytes'); self.send_header('Content-Length',str(end-start+1))
         if status==206: self.send_header('Content-Range',f'bytes {start}-{end}/{size}')
-        self.end_headers()
+        self.end_headers(); self.connection.settimeout(READER_SECONDS)
         with (DATA/'audio'/t['id']).open('rb') as f:
             f.seek(start); remaining=end-start+1
             while remaining:
                 chunk=f.read(min(65536,remaining))
-                if not chunk: break
-                self.wfile.write(chunk); remaining-=len(chunk)
+                if not chunk: self.incomplete=True; break
+                try: self.wfile.write(chunk)
+                except OSError: self.incomplete=True; return
+                remaining-=len(chunk)
 
 def main():
     parser=argparse.ArgumentParser(); parser.add_argument('command',choices=['serve','bootstrap-admin','recover-admin'],nargs='?',default='serve'); parser.add_argument('--email'); parser.add_argument('--port',type=int,default=8765); args=parser.parse_args(); init()

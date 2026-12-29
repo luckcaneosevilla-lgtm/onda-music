@@ -390,6 +390,7 @@ class YtDlpResolver:
                 if response.status not in (200,206):raise AudioUnavailable(f'upstream_{response.status}')
                 if mime not in ('audio/mp4','application/octet-stream'):raise AudioUnavailable('upstream_type')
                 response.ivox_timings={'resolve_ms':round((resolved-started)*1000,2),'upstream_headers_ms':round((time.perf_counter()-resolved)*1000,2),'prefix_hit':False}
+                response.ivox_reopen=lambda start,end,url=url:get_response(url,{'Range':f'bytes={start}-{end}'},timeout=5)
                 return connection,response,mime if mime.startswith('audio/') else item['mime']
             raise AudioUnavailable()
         except (OSError,http.client.HTTPException,AudioUnavailable,ProviderError) as error:
